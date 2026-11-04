@@ -50,6 +50,7 @@ class MedusaHC:
         self.last_error = ""
         self.sensor_error = False
         self._resume_preparing = False
+        self._simulate_print = False
         self._change_state = None
         self.feeder_open = False
         self.layer = 0
@@ -70,6 +71,10 @@ class MedusaHC:
             "MHC_TOOL_OFFSET": (self.cmd_MHC_TOOL_OFFSET, "Apply a tool offset"),
             "MHC_ASSIGN_TOOL": (self.cmd_MHC_ASSIGN_TOOL, "Sync klipper-toolchanger"),
             "MHC_LAYER_SET": (self.cmd_MHC_LAYER_SET, "Update the current layer"),
+            "MHC_SIMULATE_PRINT": (
+                self.cmd_MHC_SIMULATE_PRINT,
+                "Treat tool changes as if a print is running",
+            ),
         }
         for name, (handler, description) in commands.items():
             self.gcode.register_command(name, handler, desc=description)
@@ -148,6 +153,7 @@ class MedusaHC:
             "feeder_open": self.feeder_open,
             "layer": self.layer,
             "sensor_error": self.sensor_error,
+            "simulate_print": self._simulate_print,
             "tool_count": self._tool_count(),
             "sensors": sensors,
         }
@@ -271,6 +277,8 @@ class MedusaHC:
         raise self.printer.command_error(message)
 
     def _is_printing(self):
+        if self._simulate_print:
+            return True
         stats = self.printer.lookup_object("print_stats", None)
         return getattr(stats, "state", "") == "printing"
 
@@ -305,6 +313,15 @@ class MedusaHC:
     # ---------------------------------------------------------------------
     # Reusable physical operations
     # ---------------------------------------------------------------------
+
+    def _released_x(self, v):
+        """X where a picked hotend is clear of the keyhole.
+
+        This is the dock shift line, the same X as the brush. Pickup
+        finishes here, and drop starts here. The dock center is used
+        only while engaging the keyhole.
+        """
+        return v["x"] - v["x_shift"] * v["direction"]
 
     def _old_accel(self):
         toolhead = self.printer.lookup_object("toolhead")
@@ -391,28 +408,27 @@ G90""".format(servo_angle=servo_angle, e_close=e_close))
         # print. The active offset is applied again only after reaching safety.
         self._apply_offset(0, move=0)
         self._run("SET_GCODE_OFFSET X=0 Y=0 MOVE=0")
+        # Approach on the shift line. The last 12 mm into the latch and the
+        # last 4 mm of the lock slide are slow.
+        xrel = self._released_x(v)
+        tail = min(4.0, v["x_shift"])
         self._run("""SET_VELOCITY_LIMIT ACCEL={accel}
 G90
-G1 Y{safe} X{xapproach} F{feed}""".format(
-            accel=v["accel"], safe=v["y_safe"], xapproach=v["x"] + 10*d,
-            feed=v["feed"]
+G1 Y{safe} X{xrel} F{feed}""".format(
+            accel=v["accel"], safe=v["y_safe"], xrel=xrel, feed=v["feed"]
         ))
         if not self.feeder_open:
             self._open()
         self._run("""M106 S255
-G1 Y{brushapproach} F{feed}
-G1 X{xprime} F{feed}
-G1 Y{latchapproach} F{feed}
-G1 X{xshift} F{feed}
-G1 Y{latch} F{feed}
+G1 Y{approach} F{feed}
+G1 Y{latch} F{slow}
+G1 X{xfast} F{feed}
 G1 X{x} F{slow}
 G1 Y{safe} F{feed}
 SET_VELOCITY_LIMIT ACCEL={old}""".format(
-            safe=v["y_safe"], brushapproach=v["y_brush"] + 3*d,
-            xprime=v["x"] - v["x_prime_shift"]*d,
-            feed=v["feed"], latchapproach=v["y_latch"] + 8*d,
-            xshift=v["x"] - v["x_shift"]*d, latch=v["y_latch"], x=v["x"],
-            slow=v["slow_feed"], old=old_accel
+            approach=v["y_latch"] + 12*d, feed=v["feed"], latch=v["y_latch"],
+            slow=v["slow_feed"], xfast=v["x"] - tail*d, x=v["x"],
+            safe=v["y_safe"], old=old_accel
         ))
         self._wait_moves()
         if not self._wait_for_tool(-1):
@@ -422,10 +438,14 @@ SET_VELOCITY_LIMIT ACCEL={old}""".format(
     def _pick(self, tool):
         """Collect one hotend from its dock and verify the sensor result."""
         v = self._motion_values(tool)
-        d = v["direction"]
         old_accel = self._old_accel()
         self._apply_offset(0, move=0)
         self._run("SET_GCODE_OFFSET X=0 Y=0 MOVE=0")
+        # Reverse of the drop. Slow the last 12 mm into the latch, the last
+        # 4 mm of the shift, and the first 5 mm back out.
+        d = v["direction"]
+        xrel = self._released_x(v)
+        tail = min(4.0, v["x_shift"])
         self._run("""SET_VELOCITY_LIMIT ACCEL={accel}
 G90
 G1 Y{safe} X{x} F{feed}""".format(
@@ -433,20 +453,17 @@ G1 Y{safe} X{x} F{feed}""".format(
         ))
         if not self.feeder_open:
             self._open()
-        self._run("""G1 Y{latch3} F{feed}
+        self._run("""M106 S255
+G1 Y{approach} F{feed}
 G1 Y{latch} F{slow}
-G1 Y{latch03} F{slow}
-G1 Y{latch} F{slow}
-G1 X{xshift2} F{feed}
-G1 X{xshift} F{slow}
-G1 Y{latch5} F{slow}
-G1 X{xshift_more} F{slow}
-M106 S255""".format(
-            feed=v["feed"],
-            latch3=v["y_latch"] + 20*d, latch=v["y_latch"], latch03=v["y_latch"] - .1*d,
-            slow=v["slow_feed"], xshift2=v["x"] - (v["x_shift"] - 4)*d,
-            xshift=v["x"] - v["x_shift"]*d, latch5=v["y_latch"] + 5*d,
-            xshift_more=v["x"] - (v["x_shift"] + 2)*d
+G1 X{xfast} F{feed}
+G1 X{xrel} F{slow}
+G1 Y{backoff} F{slow}
+G1 Y{safe} F{feed}""".format(
+            approach=v["y_latch"] + 12*d, feed=v["feed"], latch=v["y_latch"],
+            slow=v["slow_feed"],
+            xfast=v["x"] - (v["x_shift"] - tail)*d, xrel=xrel,
+            backoff=v["y_latch"] + 5*d, safe=v["y_safe"],
         ))
         self._wait_moves()
         if not self._wait_for_tool(tool):
@@ -456,6 +473,51 @@ M106 S255""".format(
         self._run("SET_VELOCITY_LIMIT ACCEL=%s" % old_accel)
         self._run("M106 S0")
         self.gcode.respond_info("MHC_SET OK: T%d installed" % tool)
+
+    def _clean_gcode(self, v, state, retract=None):
+        """Wipe centered 2 mm off the dock shift line, at brush Y.
+
+        The shift line ``dock_x - x_shift * direction`` is as far as the
+        head can go toward the next docked tool. The wipe center is 2 mm
+        back from that line, toward this dock, and each X stroke runs
+        2 mm to either side of that center. Motion ends at ``y_safe``.
+        """
+        d = v["direction"]
+        cmy = float(state.get("y_clean_move", 0.0))
+        cmf = float(state.get("clean_move_speed", 250.0)) * 60.0
+        ptfe = float(state.get("ptfe_clean_slow_speed", 12.5)) * 60.0
+        brush_x = v["x"] - v["x_shift"] * d
+        brush_y = v["y_brush"]
+        # Center 2 mm toward the dock. Edges are the shift line and 4 mm in.
+        start_x = brush_x + 4.0 * d
+        start_y = brush_y - (cmy * d) / 2.0
+        retract_gcode = ""
+        if retract is not None:
+            retract_gcode = "G1 E-%s F%s\n" % (retract[0], retract[1])
+        return """G90
+G1 X{bx} F{feed}
+G1 Y{by} F{feed}
+G91
+G1 X{xout} F{ptfe}
+G1 Y{ybed} F{feed}
+G1 X{xback} F{feed}
+G1 X{xout} F{ptfe}
+G90
+G1 X{sx} Y{sy} F{feed}
+G91
+G1 X{cmx1} Y{cmy1} F{cmf}
+G1 Y{cmy2} F{cmf}
+G1 X{cmx2} Y{cmy1} F{cmf}
+G1 Y{cmy2} F{cmf}
+G1 X{cmx1} Y{cmy1} F{cmf}
+{retract}G90
+G1 Y{safe} F{feed}""".format(
+            bx=brush_x, by=brush_y, feed=v["feed"],
+            xout=4.0 * d, ptfe=ptfe, ybed=6.0 * d, xback=-4.0 * d,
+            sx=start_x, sy=start_y,
+            cmx1=-4.0 * d, cmy1=cmy * d, cmy2=-cmy * d, cmx2=4.0 * d,
+            cmf=cmf, retract=retract_gcode, safe=v["y_safe"],
+        )
 
     def _after_pick(self, tool, v):
         """Prime, brush-clean and apply offsets after a successful pickup.
@@ -499,9 +561,6 @@ G90""".format(
                 retract=retract, rf=retract_speed * 60.
             ))
         if preparing and int(state.get("clean_move", 1)) != 0:
-            cmx = float(state.get("x_clean_move", 0.0))
-            cmy = float(state.get("y_clean_move", 0.0))
-            cmf = float(state.get("clean_move_speed", 250.0)) * 60.0
             # On a tool's first use the slicer has no matching tool-change
             # unretract queued. Use dedicated short retracts after both prime
             # and cleaning; later changes retain the normal retract values.
@@ -509,32 +568,7 @@ G90""".format(
                 "first_prime_clean_retract", 0.1
             )) if first_prime_executed else float(state.get("clean_retract", 0.0))
             rf = float(state.get("clean_retract_speed", 1.0)) * 60.0
-            d = v["direction"]
-            ptfe = float(state.get("ptfe_clean_slow_speed", 12.5)) * 60.0
-            self._run("""G90
-G1 Y{brush} F{feed}
-G1 X{xprime} F{feed}
-G91
-G1 X{xptfe} F{ptfe}
-G1 Y{yptfe} F{feed}
-G1 X{xptfe_back} F{feed}
-G1 X{xptfe} F{ptfe}
-G1 X{xbrush} F{feed}
-G1 Y{ybrush} F{feed}
-G1 X{cmx1} Y{cmy1} F{cmf}
-G1 Y{cmy2} F{cmf}
-G1 X{cmx2} Y{cmy1} F{cmf}
-G1 Y{cmy2} F{cmf}
-G1 X{cmx1} Y{cmy1} F{cmf}
-G1 E-{retract} F{rf}
-G90
-G1 Y{safe} F{feed}""".format(
-                xprime=v["x"]-v["x_prime_shift"]*d, brush=v["y_brush"], feed=v["feed"],
-                xptfe=10*d, ptfe=ptfe, yptfe=6*d, xptfe_back=-10*d, xbrush=10*d,
-                ybrush=-8*d,
-                cmx1=-cmx*d, cmy1=cmy*d, cmy2=-cmy*d, cmx2=cmx*d,
-                cmf=cmf, retract=retract, rf=rf, safe=v["y_safe"]
-            ))
+            self._run(self._clean_gcode(v, state, retract=(retract, rf)))
             self._apply_offset(tool)
         else:
             self._run("G1 Y%s F%s" % (v["y_safe"], v["feed"]))
@@ -565,8 +599,10 @@ G1 Y{safe} F{feed}""".format(
             self._home()
             self._apply_offset(tool, move=0)
             direction = int(self._tool_cfg().get("tools_direction", 1))
-            if not self._resume_preparing:
-                self._run("G91\nG1 %s F14000\nG90" % (("Y%s Z3" % (-2*direction)) if self._is_printing() else "Z1"))
+            # A manual tool change is already clear of the bed. During a
+            # print, lift and shift off the part before traveling to the dock.
+            if self._is_printing() and not self._resume_preparing:
+                self._run("G91\nG1 Y%s Z3 F14000\nG90" % (-2 * direction))
             current = self._current_tool()
             if current == -2:
                 self._fail("MHC_SET: ambiguous sensor state")
@@ -699,6 +735,19 @@ G1 Y{safe} F{feed}""".format(
     def cmd_MHC_CLOSE(self, gcmd):
         self._close()
 
+    def cmd_MHC_SIMULATE_PRINT(self, gcmd):
+        """Make tool changes follow the in-print prime and clean path."""
+        enable = gcmd.get_int("ENABLE", None)
+        if enable is None:
+            state = "on" if self._simulate_print else "off"
+            self.gcode.respond_info("MHC_SIMULATE_PRINT: %s" % state)
+            return
+        if enable not in (0, 1):
+            raise gcmd.error("MHC_SIMULATE_PRINT ENABLE must be 0 or 1")
+        self._simulate_print = bool(enable)
+        state = "on" if self._simulate_print else "off"
+        self.gcode.respond_info("MHC_SIMULATE_PRINT: %s" % state)
+
     def cmd_MHC_CLEAN(self, gcmd):
         tool = self._current_tool()
         if tool < 0:
@@ -708,38 +757,10 @@ G1 Y{safe} F{feed}""".format(
         v = self._motion_values(tool)
         state = self._macro("TOOL_STATE_%d" % tool)
         old_accel = self._old_accel()
-        cmx = float(state.get("x_clean_move", 0.0))
-        cmy = float(state.get("y_clean_move", 0.0))
-        cmf = float(state.get("clean_move_speed", 250.0)) * 60.0
-        ptfe = float(state.get("ptfe_clean_slow_speed", 12.5)) * 60.0
-        d = v["direction"]
-        self._run("""SET_VELOCITY_LIMIT ACCEL={accel}
-G90
-G1 Y{safe} F{feed}
-G1 X{xprime} F{feed}
-G1 Y{brush} F{feed}
-G91
-G1 X{xptfe} F{ptfe}
-G1 Y{yptfe} F{feed}
-G1 X{xptfe_back} F{feed}
-G1 X{xptfe} F{ptfe}
-G1 X{xbrush} F{feed}
-G1 Y{ybrush} F{feed}
-G1 X{cmx1} Y{cmy1} F{cmf}
-G1 Y{cmy2} F{cmf}
-G1 X{cmx2} Y{cmy1} F{cmf}
-G1 Y{cmy2} F{cmf}
-G1 X{cmx1} Y{cmy1} F{cmf}
-G90
-G1 Y{safe} F{feed}
-SET_VELOCITY_LIMIT ACCEL={old}""".format(
-            accel=v["accel"], safe=v["y_safe"], feed=v["feed"],
-            xprime=v["x"] - v["x_prime_shift"]*d, brush=v["y_brush"],
-            xptfe=10*d, ptfe=ptfe, yptfe=6*d, xptfe_back=-10*d,
-            xbrush=10*d, ybrush=-8*d,
-            cmx1=-cmx*d, cmy1=cmy*d,
-            cmy2=-cmy*d, cmx2=cmx*d, cmf=cmf, old=old_accel
-        ))
+        self._run("SET_VELOCITY_LIMIT ACCEL=%s\nG90\nG1 Y%s F%s" % (
+            v["accel"], v["y_safe"], v["feed"]))
+        self._run(self._clean_gcode(v, state))
+        self._run("SET_VELOCITY_LIMIT ACCEL=%s" % old_accel)
 
     def cmd_MHC_ERROR(self, gcmd):
         """Record a failed change and pause an active print once."""

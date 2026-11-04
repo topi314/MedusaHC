@@ -4,6 +4,10 @@ This file summarizes the major public changes between MedusaHC releases. The pro
 
 ## Unreleased
 
+- Brush cleaning now runs on the dock shift line (`x_t - x_shift` along
+  `tools_direction`, at `y_brush`) instead of the prime-column path. Parking
+  travels directly to the keyhole shift and returns to the dock center only
+  to lock the hotend.
 - Made the tested Python tool-change controller the default implementation on
   `main` and preserved the final macro implementation in the frozen
   `legacy-macros` branch.

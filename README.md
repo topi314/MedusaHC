@@ -485,11 +485,15 @@ Each hotend must have its own `TOOL_STATE` macro (`_TOOL_STATE_0`, `_TOOL_STATE_
 - `variable_clean_move_speed` — brush crossing speed in mm/s for this tool, used both by CLEAN and by cleaning after pickup. Read from `_TOOL_STATE_n` on each operation; changes apply to the next cleaning cycle.
 
 Pickup moves to `y_prime` at the X position set by `x_prime_shift` before
-extrusion. All priming and the prime retract finish there. The next move is
-to `y_brush`, before any cleaning X stroke. The entire slow/fast PTFE path
-then runs relative to `y_brush`; the crossing starts 2 mm toward the dock from this
-reference, preserving the original mirrored geometry. Both Y values default
-to -45 mm. The PTFE passes retain `ptfe_clean_slow_speed`.
+extrusion. All priming and the prime retract finish there. The brush is on
+the dock shift line, `X = x_t - x_shift * tools_direction`, at `y_brush`.
+Cleaning moves to that point. The slow PTFE strokes and the fast zigzag
+stay on the brush or move back toward this tool's dock, not past the brush
+toward the next docked tool. `CLEAN` uses the same
+path. Pickup engages on the dock center, then shifts clear of the keyhole.
+Parking starts on that same shifted X and slides back to the dock center
+only to lock the hotend. The PTFE passes retain
+`ptfe_clean_slow_speed`.
 
 - `variable_clean_retract`
 
