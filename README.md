@@ -385,8 +385,13 @@ Since a single extruder motor is used for all tools, this block must specify the
 
 #### [extruder], [extruder1], etc.
 
-Nothing special here. All extruders share the same **step**, **dir**, and **enable** pins. The rest is standard extruder configuration.
+All extruders share the same **step**, **dir**, and **enable** pins. The rest is standard extruder configuration.
 A corresponding `extruder` block must be created for each hotend.
+
+MedusaHC makes the mounted tool's extruder the active one. Two details keep the shared pins working across that switch:
+
+- Before every `ACTIVATE_EXTRUDER`, MedusaHC moves the outgoing extruder 0.1 mm out and back. The MCU toggles the dir pin per stepper instead of setting a level, and this leaves the pin where the next stepper expects it. Without it the motor turns the wrong way after a tool change.
+- If the extruder motor has a TMC driver section, set `step_pulse_duration: 0.000002` in **every** extruder block. Klipper otherwise enables step-on-both-edges for `[extruder]` only, and the other extruders move twice as far.
 
 #### [gcode_macro T0], [gcode_macro T1], etc.
 

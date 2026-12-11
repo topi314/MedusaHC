@@ -25,6 +25,12 @@ multiplied by 60 where needed.
 import copy
 import logging
 
+# Out-and-back E move that parks the shared dir pin before another extruder
+# takes over. Long enough to outlast pressure-advance smoothing, small enough
+# not to matter to a hot nozzle.
+PARK_E_DISTANCE = 0.1  # mm
+PARK_E_SPEED = 5.0  # mm/s
+
 
 class _OperationPaused(Exception):
     """Internal control-flow signal after an active print was safely paused."""
@@ -87,6 +93,7 @@ class MedusaHC:
                 "[medusahc] could not find [%s]" % self.pin_watch_name
             )
         self.feeder_open = bool(int(self._global().get("feeder_open", 0)))
+        self._wrap_activate_extruder()
         # Keep the servo output disabled during MCU/config startup, then move it
         # directly to the configured closed position as soon as Klipper is
         # ready.  This avoids a hard-coded initial_angle briefly opening the
@@ -113,6 +120,8 @@ class MedusaHC:
                     "e_cur_high", current * float(cfg.get("e_cur_high_mult", 1.7))
                 )
             self._restore_saved_offsets()
+            if self._current_tool() >= 0:
+                self._activate_extruder(self._current_tool())
             self._close()
             self.gcode.respond_info("MedusaHC controller initialized")
         except Exception:
@@ -373,6 +382,68 @@ G90""".format(servo_angle=servo_angle, e_close=e_close))
         self.feeder_open = False
         self._set_compat("feeder_open", 0)
 
+    def _activate_extruder(self, tool):
+        """Make Klipper's active extruder follow the mounted hotend.
+
+        Heater, pressure advance and E position then belong to that tool,
+        so M104/M109 without T and the prime/clean extrusion use it.
+        """
+        name = "extruder" if tool == 0 else "extruder%d" % tool
+        if self.printer.lookup_object(name, None) is None:
+            self.gcode.respond_info("MedusaHC: no [%s] section; active "
+                                    "extruder left unchanged" % name)
+            return
+        toolhead = self.printer.lookup_object("toolhead")
+        if toolhead.get_extruder().get_name() != name:
+            self._run("ACTIVATE_EXTRUDER EXTRUDER=%s" % name)
+
+    def _wrap_activate_extruder(self):
+        """Park the shared dir pin on every ACTIVATE_EXTRUDER, whoever sends it."""
+        builtin = self.gcode.register_command("ACTIVATE_EXTRUDER", None)
+        if builtin is None:
+            return
+
+        def cmd_ACTIVATE_EXTRUDER(gcmd):
+            self._park_extruder_dir(gcmd.get("EXTRUDER", None))
+            builtin(gcmd)
+
+        self.gcode.register_command(
+            "ACTIVATE_EXTRUDER", cmd_ACTIVATE_EXTRUDER,
+            desc="Change the active extruder",
+        )
+
+    def _park_extruder_dir(self, target):
+        """Leave the active extruder's stepper with the dir pin at its reset level.
+
+        Every extruder section drives the same motor through its own stepper
+        object on the same pins. The MCU toggles the dir pin whenever one
+        stepper object changes direction, so each of them only tracks the pin
+        correctly while all the others last stepped toward the pin's reset
+        level. A tiny out-and-back move, ending in that direction, restores
+        this before another extruder takes over. Without it the motor turns
+        the wrong way after a tool change that follows a retract.
+        """
+        toolhead = self.printer.lookup_object("toolhead")
+        extruder = toolhead.get_extruder()
+        motor = getattr(extruder, "extruder_stepper", None)
+        if motor is None or extruder.get_name() == target:
+            return
+        if not extruder.get_heater().can_extrude:
+            self.gcode.respond_info(
+                "MedusaHC: %s is below min_extrude_temp, so its dir pin was "
+                "not parked; the extruder may turn the wrong way"
+                % extruder.get_name()
+            )
+            return
+        # The pin rests low. An inverted dir pin is low for forward steps, a
+        # plain one for backward steps, so the move back must go that way.
+        inverted = motor.stepper.get_dir_inverted()[0]
+        pos = toolhead.get_position()
+        away = list(pos)
+        away[3] += -PARK_E_DISTANCE if inverted else PARK_E_DISTANCE
+        toolhead.move(away, PARK_E_SPEED)
+        toolhead.move(pos, PARK_E_SPEED)
+
     def _apply_offset(self, tool, move=1):
         """Apply the stored XYZ correction for a selected hotend."""
         offsets = self._offsets()
@@ -468,6 +539,7 @@ G1 Y{safe} F{feed}""".format(
         self._wait_moves()
         if not self._wait_for_tool(tool):
             self._fail("MHC_SET: sensors did not confirm T%d" % tool)
+        self._activate_extruder(tool)
         self._close()
         self._after_pick(tool, v)
         self._run("SET_VELOCITY_LIMIT ACCEL=%s" % old_accel)
@@ -607,6 +679,7 @@ G90""".format(
             if current == -2:
                 self._fail("MHC_SET: ambiguous sensor state")
             if current == tool:
+                self._activate_extruder(tool)
                 if self._resume_preparing:
                     v = self._motion_values(tool)
                     old_accel = self._old_accel()
